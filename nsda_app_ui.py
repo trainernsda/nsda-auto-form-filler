@@ -12,6 +12,13 @@ from selenium.webdriver.common.keys import Keys
 import streamlit as st
 import base64
 from PIL import Image, ImageOps
+import threading
+from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait, FIRST_COMPLETED
+try:
+    from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
+except Exception:
+    try: from streamlit.scriptrunner import add_script_run_ctx, get_script_run_ctx
+    except Exception: add_script_run_ctx = get_script_run_ctx = None
 
 ICON_PATH = "my_icon.png"
 try:
@@ -617,7 +624,9 @@ if uploaded_file is not None:
         st.markdown("<div class='card-heading-light'>🌐 Portal Authentication & Browser Initialization</div>", unsafe_allow_html=True)
         if st.button("🚀 NSDA Portal Log In"):
             try:
-                driver = webdriver.Chrome()
+                _chrome_opts = webdriver.ChromeOptions()
+                for _flag in ("--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows", "--disable-features=CalculateNativeWinOcclusion"): _chrome_opts.add_argument(_flag)  # একসাথে অনেক উইন্ডো চললে ব্যাকগ্রাউন্ড উইন্ডো যেন ধীর/স্থির না হয়
+                driver = webdriver.Chrome(options=_chrome_opts)
                 driver.maximize_window()
                 driver.get(LOGIN_URL)
                 st.session_state.driver = driver
@@ -968,6 +977,168 @@ if uploaded_file is not None:
             raise RuntimeError("ফর্ম লোড হয়নি (লগইন সেশন শেষ হয়েছে কি না দেখুন), URL: %s" % driver.current_url)
         time.sleep(0.5)
 
+    # ═════════ PARALLEL-BEGIN: একসাথে সর্বোচ্চ ২৪টি ফর্ম (প্রতিটি আলাদা উইন্ডোতে, একই সময়ে) ═════════
+    PARALLEL_MAX = 24
+    PARALLEL_FORM_TIMEOUT = 90
+    PARALLEL_WINDOW_FEATURES = "popup=yes,width=1280,height=860,left=%d,top=%d"
+
+    def _pl_open_windows(driver, origin, n):
+        # লগইন-করা মূল ট্যাব থেকে n টি নতুন উইন্ডো খোলে (window.open → sessionStorage কপি হয়, তাই আবার লগইন লাগে না)
+        handles, err = [], None
+        try:
+            driver.switch_to.window(origin)
+            for i in range(n):
+                before = set(driver.window_handles)
+                driver.execute_script("window.open(arguments[0], '_blank', arguments[1]);", TRAINEE_CREATE_URL, PARALLEL_WINDOW_FEATURES % (20 + (i % 12) * 28, 20 + (i % 12) * 22))
+                end = time.time() + 10
+                new = []
+                while time.time() < end and not new:
+                    new = [h for h in driver.window_handles if h not in before]
+                    if not new: time.sleep(0.05)
+                if not new: raise RuntimeError("নতুন উইন্ডো খোলা যায়নি (%d/%d)" % (i + 1, n))
+                handles.append(new[0])
+        except Exception as e:
+            err = str(e)
+        return handles, err
+
+    def _pl_attach_driver(addr, driver_path=None):
+        # একই Chrome-এর সাথে আরেকটি আলাদা chromedriver সেশন জুড়ে দেয়; প্রতিটি সেশন নিজের উইন্ডো চালায়, তাই সত্যিকারের সমান্তরাল
+        opts = webdriver.ChromeOptions()
+        opts.add_experimental_option("debuggerAddress", addr)
+        if driver_path:
+            from selenium.webdriver.chrome.service import Service
+            return webdriver.Chrome(service=Service(executable_path=driver_path), options=opts)
+        return webdriver.Chrome(options=opts)
+
+    def _pl_release_driver(sd):
+        # শুধু অতিরিক্ত chromedriver প্রসেস বন্ধ হয়; Chrome ও পূরণ-করা উইন্ডোগুলো খোলা থাকে (quit() ইচ্ছা করেই ব্যবহার করা হয়নি)
+        try: sd.service.stop()
+        except Exception: pass
+
+    def _pl_fill_row(sd, idx, row, docs_on, docs_folder, embedded, res):
+        # নিচের ক্রম হুবহু আগের "Auto-Fill All Trainees" লুপের মতো; শুধু st.* বার্তাগুলো res-এ জমা হয় (থ্রেড থেকে UI আঁকা হয় না)
+        select_ng_zorro_calendar(sd, "enrollmentDate", row.get("Date_of_Enrollment"))
+        select_nz_dropdown(sd, "batchId", row.get("Batch"))
+        js_fill(sd, "nameEnglish", row.get("Name_En"))
+        js_fill(sd, "nameBangla", row.get("Name_Bn"))
+        select_ng_zorro_calendar(sd, "dobDate", row.get("Date_of_Birth"))
+        select_nz_dropdown(sd, "idTypeId", row.get("Identification_type"))
+        time.sleep(0.3)
+        nid_val = row.get("Nid_No") or row.get("NID_No") or row.get("Nid No")
+        js_fill(sd, "idNo", nid_val)
+        select_nz_dropdown(sd, "genderId", row.get("Sex"))
+        pwd_val = row.get("PWD")
+        select_nz_dropdown(sd, "pwd", pwd_val)
+        if pwd_val and str(pwd_val).strip().lower() in ["yes", "হ্যাঁ", "true", "1"]:
+            time.sleep(0.6)
+            disability_val = get_val(row, ["If_Yes_Type_of_PWD", "If 'Yes' Type of PWD", "If 'Yes' Type of Disability", "Disability_Type"])
+            _pwd_problems = []
+            fill_pwd_disability(sd, disability_val, _pwd_problems)
+            for _pp in _pwd_problems:
+                res["warnings"].append("♿ " + _pp)
+                res["doc_msgs"].append(_pp)
+
+        mobile = str(row.get("Contact_Number", ""))
+        if mobile and not mobile.startswith("0") and len(mobile) == 10: mobile = "0" + mobile
+        js_fill(sd, "contactNo", mobile)
+        js_fill(sd, "email", row.get("Email_ID"))
+
+        if docs_on:
+            _doc_msgs = upload_documents(sd, row, idx, df, docs_folder, embedded)
+            for _m in _doc_msgs:
+                res["doc_msgs"].append("%s → %s" % (row.get("Name_En", idx + 1), _m))
+
+        addr_problems, addr_warnings = [], []
+        perm_wanted = _addr_wanted(row, ADDR_PERM_COLUMNS)
+        pres_wanted = _addr_wanted(row, ADDR_PRES_COLUMNS)
+        perm_ok, perm_read = fill_address_block(sd, "Permanent", ADDR_PERM_CONTROLS, perm_wanted, addr_problems)
+        select_nz_dropdown(sd, "ruralOrUrbanArea", row.get("Rural_Urban"))
+        pres_ok, pres_read = fill_address_block(sd, "Present", ADDR_PRES_CONTROLS, pres_wanted, addr_problems)
+        handle_same_as_permanent(sd, perm_ok, perm_read, pres_ok, pres_read, pres_wanted, addr_problems, addr_warnings)
+
+        select_nz_dropdown(sd, "religionId", row.get("Religion"))
+        select_nz_dropdown(sd, "ethnicityId", row.get("Ethnicity"))
+        select_nz_dropdown(sd, "educationId", row.get("Educational_Qualification"))
+        select_nz_dropdown(sd, "maritalStatusId", row.get("Marital_Status"))
+        js_fill(sd, "fatherNameEnglish", row.get("Father_Name_En"))
+        js_fill(sd, "fatherNameBangla", row.get("Father_Name_Bn"))
+        js_fill(sd, "motherNameEnglish", row.get("Mother_Name_En"))
+        js_fill(sd, "motherNameBangla", row.get("Mother_Name_Bn"))
+        js_fill(sd, "emergencyContactNo", row.get("Emergency_Contact"))
+        js_fill(sd, "noOfFamilyMember", row.get("Household_Member"))
+        js_fill(sd, "familyIncomeSource", row.get("Source_Income"))
+        js_fill(sd, "familyMonthlyIncome", row.get("Monthly_Income"))
+        js_fill(sd, "familyPerHeadPerDayIncome", row.get("Income_Per_Person"))
+
+        select_nz_dropdown(sd, "anyBankAcc", row.get("Bank_Account"))
+        time.sleep(0.5)
+        fill_by_label(sd, "name of bank", get_val(row, ["Bank_Name", "Name_of_Bank", "BankName"]))
+        fill_by_label(sd, "branch of bank", get_val(row, ["Branch_Name", "Bank_Branch", "Branch_of_Bank", "Branch"]))
+        fill_by_label(sd, "account number", get_val(row, ["Account_Number", "Account_No", "Bank_Account_No", "Bank_Account_Number"]))
+
+        select_nz_dropdown(sd, "anyTrainingInPast", row.get("Skills_Training"))
+        time.sleep(0.5)
+        fill_by_label(sd, "name of course", get_val(row, ["Course_Name", "Name_of_Course", "Training_Course_Name"]))
+        fill_by_label(sd, "duration of course", get_val(row, ["Course_Duration", "Duration_of_Course", "Duration_Hours", "Duration"]))
+        fill_by_label(sd, "name of training provider", get_val(row, ["Training_Provider", "Provider_Name", "Name_of_Training_Provider"]))
+        fill_by_label(sd, "received certificate", get_val(row, ["Received_Certificate", "Certificate_Received", "Certificate"]))
+
+        select_nz_dropdown(sd, "empStatusBeforeTrainingId", row.get("Employment_Status"))
+        time.sleep(0.5)
+        fill_by_label(sd, "nature of work", get_val(row, ["Nature_of_Work", "Work_Nature", "Nature_Work"]))
+        js_fill(sd, "monthlyIncome", row.get("Monthly_Income_Cash"))
+        select_nz_dropdown(sd, "learnAboutThisTrainingId", row.get("Learn_About_Training"))
+        if addr_problems:
+            res["errors"].append(f"⛔ {row.get('Name_En')}: ঠিকানার কিছু required ফিল্ড পূরণ/যাচাই হয়নি।")
+            for _p in addr_problems: res["errors"].append("📍 " + _p)
+            for _w in addr_warnings: res["warnings"].append("📍 " + _w)
+        else:
+            res["addr_msgs"].extend(addr_warnings)
+            res["success"] = f"🎉 Trainee {row.get('Name_En')} data successfully populated!"
+
+    def _pl_worker(addr, driver_path, handle, idx, row, docs_on, docs_folder, embedded):
+        res = {"idx": idx, "name": str(row.get("Name_En")), "filled": False, "errors": [], "warnings": [], "doc_msgs": [], "addr_msgs": [], "success": None}
+        sd = None
+        try:
+            sd = _pl_attach_driver(addr, driver_path)
+            sd.switch_to.window(handle)
+            try: sd.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})  # পেছনের উইন্ডোও "ফোকাসড" ধরে কাজ করবে
+            except Exception: pass
+            try: WebDriverWait(sd, PARALLEL_FORM_TIMEOUT).until(EC.presence_of_element_located((By.CSS_SELECTOR, _FORM_READY_CSS)))
+            except Exception: raise RuntimeError("ফর্ম লোড হয়নি (লগইন সেশন শেষ হয়েছে কি না দেখুন)")
+            time.sleep(0.5)
+            _pl_fill_row(sd, idx, row, docs_on, docs_folder, embedded, res)
+            res["filled"] = True
+        except Exception as e:
+            res["errors"].append(f"Data entry execution error ({res['name']}): {e}")
+        finally:
+            if sd is not None: _pl_release_driver(sd)
+        return res
+
+    def _pl_run_batch(driver, origin, indices, docs_on, docs_folder, embedded, on_progress=None, ctx=None):
+        # indices-এর প্রতিটির জন্য একটি করে উইন্ডো খুলে সবগুলো একই সময়ে পূরণ করে; (পূরণ-করা indices, ফলাফল, উইন্ডো-খোলার ত্রুটি) ফেরত দেয়
+        addr = (driver.capabilities.get("goog:chromeOptions") or {}).get("debuggerAddress")
+        if not addr: raise RuntimeError("Chrome-এর debuggerAddress পাওয়া যায়নি; Log In বাটন থেকে Chrome নতুন করে খুলুন।")
+        _svc_path = getattr(getattr(driver, "service", None), "path", None)
+        driver_path = _svc_path if (_svc_path and os.path.isfile(str(_svc_path))) else None
+        handles, open_err = _pl_open_windows(driver, origin, len(indices))
+        run = list(indices[:len(handles)])
+        results = []
+        if run:
+            def _init_thread():
+                if ctx is not None and add_script_run_ctx is not None:
+                    try: add_script_run_ctx(threading.current_thread(), ctx)
+                    except Exception: pass
+            with ThreadPoolExecutor(max_workers=len(run), initializer=_init_thread) as ex:
+                futs = [ex.submit(_pl_worker, addr, driver_path, handles[k], i, df.iloc[i], docs_on, docs_folder, embedded) for k, i in enumerate(run)]
+                pending = set(futs)
+                while pending:
+                    _done, pending = _futures_wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+                    if on_progress: on_progress(len(futs) - len(pending), len(futs))
+            results = [f.result() for f in futs]
+        return run, results, open_err
+    # ═════════ PARALLEL-END ═════════
+
     if "driver" in st.session_state:
         current_idx = st.session_state.get("currentIndex", start_serial - 1)
         if current_idx < (start_serial - 1): current_idx = start_serial - 1
@@ -1001,6 +1172,37 @@ if uploaded_file is not None:
             for _err in st.session_state.get("calendar_errors", [])[-4:]: st.warning("⚠️ ক্যালেন্ডার থেকে তারিখ সিলেক্ট হয়নি → " + _err)
             for _dm in st.session_state.get("doc_messages", [])[-6:]: st.warning("📎 " + _dm)
             for _am in st.session_state.get("address_messages", [])[-6:]: st.warning("📍 " + _am)
+
+            _pl_n = min(PARALLEL_MAX, actual_end - current_idx)
+            st.caption(f"⚡⚡ Parallel: এই চাপে একসাথে {_pl_n} টি ফর্ম আলাদা উইন্ডোতে খুলে একই সময়ে পূরণ হবে (সর্বোচ্চ {PARALLEL_MAX})। শেষ হলে উইন্ডোগুলো দেখে Submit দিন, তারপর বাটন আবার চাপলে পরের ব্যাচ আসবে।")
+            if st.button(f"⚡⚡ একসাথে {_pl_n} টি ফর্ম পূরণ (Parallel — Max {PARALLEL_MAX})"):
+                driver = st.session_state.driver
+                st.session_state.calendar_errors = []
+                st.session_state.doc_messages = []
+                st.session_state.address_messages = []
+                _batch = list(range(current_idx, current_idx + _pl_n))
+                _pl_status = st.empty()
+                _pl_bar = st.progress(0.0)
+                _pl_status.info(f"⏳ {len(_batch)} টি উইন্ডো একসাথে খোলা হচ্ছে ও পূরণ চলছে...")
+                def _pl_on_progress(done, total):
+                    _pl_bar.progress(min(1.0, done / max(1, total)))
+                    _pl_status.info(f"⏳ পূরণ চলছে: {done}/{total} টি সম্পন্ন")
+                try:
+                    _pl_run, _pl_results, _pl_open_err = _pl_run_batch(driver, driver.current_window_handle, _batch, st.session_state.get("auto_upload_docs", True), st.session_state.get("docs_folder", ""), st.session_state.get("embedded", {}), _pl_on_progress, get_script_run_ctx() if get_script_run_ctx else None)
+                except Exception as e:
+                    _pl_run, _pl_results, _pl_open_err = [], [], str(e)
+                _pl_status.empty(); _pl_bar.empty()
+                for _r in _pl_results:
+                    for _e in _r["errors"]: st.error(_e)
+                    for _w in _r["warnings"]: st.warning(_w)
+                    if _r["success"]: st.success(_r["success"])
+                    st.session_state.setdefault("doc_messages", []).extend(_r["doc_msgs"])
+                    st.session_state.setdefault("address_messages", []).extend(_r["addr_msgs"])
+                if _pl_open_err: st.error(f"⛔ উইন্ডো খোলায় সমস্যা: {_pl_open_err}")
+                _pl_filled = sum(1 for _r in _pl_results if _r["filled"])
+                if _pl_run: st.session_state.currentIndex = _pl_run[-1] + 1
+                _pl_left = max(0, actual_end - (_pl_run[-1] + 1 if _pl_run else current_idx))
+                st.success(f"✅ {_pl_filled}/{len(_batch)} টি ফর্মে ডেটা বসানো হয়েছে। এখন প্রতিটা উইন্ডো দেখে ম্যানুয়ালি Submit দিন।" + (f" বাকি {_pl_left} জন — Submit শেষে বাটন আবার চাপুন।" if _pl_left else ""))
 
             if st.button("⚡ Auto-Fill All Trainees (One Tab Per Row)"):
                 driver = st.session_state.driver
