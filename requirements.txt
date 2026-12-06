@@ -1,0 +1,6 @@
+streamlit
+gradio
+selenium
+pandas
+openpyxl
+pillow
